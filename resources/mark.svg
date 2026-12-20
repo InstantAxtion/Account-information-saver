@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="sg" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#a78bfa"/>
+      <stop offset="0.55" stop-color="#7c5cff"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+    <clipPath id="clip">
+      <path d="M256 84 L392 134 Q400 137 400 146 V250 C400 342 340 404 256 432 C172 404 112 342 112 250 V146 Q112 137 120 134 Z"/>
+    </clipPath>
+  </defs>
+  <path d="M256 84 L392 134 Q400 137 400 146 V250 C400 342 340 404 256 432 C172 404 112 342 112 250 V146 Q112 137 120 134 Z" fill="url(#sg)" opacity=".7" filter="url(#glow)"/>
+  <path d="M256 84 L392 134 Q400 137 400 146 V250 C400 342 340 404 256 432 C172 404 112 342 112 250 V146 Q112 137 120 134 Z" fill="url(#sg)"/>
+  <g clip-path="url(#clip)">
+    <path d="M90 60 L430 60 L430 190 Q256 250 90 190 Z" fill="url(#shine)"/>
+  </g>
+  <path d="M256 112 L370 154 V250 C370 326 322 380 256 404 C190 380 142 326 142 250 V154 Z" fill="none" stroke="#fff" stroke-opacity=".28" stroke-width="6"/>
+  <circle cx="256" cy="236" r="38" fill="#0c0b1d"/>
+  <path d="M242 258 L228 330 Q227 338 235 338 H277 Q285 338 284 330 L270 258 Z" fill="#0c0b1d"/>
+</svg>

@@ -1,0 +1,146 @@
+name: Build apps
+
+# Builds the Android APK and the Windows desktop app. Every push to the main branch
+# publishes them as a GitHub Release "v1.0.<run number>", which is where the apps'
+# "Check for updates" button looks for new versions.
+#
+# Distributed builds ask for the sync project on first launch.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # On the main branch: make a draft release first. Each build uploads its file straight into it
+  # (no Actions artifact storage), and "release" publishes it once all three builds worked.
+  prepare:
+    permissions: { contents: write }
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.p.outputs.publish }}
+    steps:
+      - id: p
+        env: { DEFAULT_BRANCH: "${{ github.event.repository.default_branch }}", GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: |
+          if [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+            gh release create v1.0.${{ github.run_number }} --draft --target ${{ github.sha }} --title "Hunter's Account Security System 1.0.${{ github.run_number }}" --notes-file - <<'NOTES'
+          Windows: download **Hunters-Account-Security-System-Windows-Setup.exe**. Android: download **Hunters-Account-Security-System-Android.apk**.
+          Chrome / Edge: **Hunters-Account-Security-System-Chrome.zip**. Firefox: **Hunters-Account-Security-System-Firefox.zip**.
+          Already installed? Use ☰ → Check for updates in the app.
+          (latest.yml is used by the update button. You don't need to download it.)
+          NOTES
+            echo publish=true >> "$GITHUB_OUTPUT"
+          else
+            echo publish=false >> "$GITHUB_OUTPUT"
+          fi
+
+  android:
+    permissions: { contents: write }
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Accept Android SDK licenses (SDK is preinstalled on the runner)
+        run: |
+          SDKM=$(ls -d $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | tail -1)
+          yes | "$SDKM" --licenses > /dev/null || true
+      - run: npm ci
+      - name: Set version 1.0.${{ github.run_number }}
+        run: npm version 1.0.${{ github.run_number }} --no-git-tag-version
+      - run: npm run build
+      - run: npx cap add android
+      - name: Add app icon, splash and autofill service
+        run: node scripts/patch-android.cjs
+      - run: npx cap sync android
+      - name: Build APK
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+      - name: Sign release with private Android key
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE_B64:?Missing Android keystore}" "${STORE_PASS:?}" "${KEY_ALIAS:?}" "${KEY_PASS:?}"
+          key=$(mktemp "$RUNNER_TEMP/signing.XXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$key"
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          apk=Hunters-Account-Security-System-Android.apk
+          "$tools/zipalign" -f -P 16 4 android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose "$apk"
+      - name: Upload to the release
+        if: needs.prepare.outputs.publish == 'true'
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: gh release upload v1.0.${{ github.run_number }} Hunters-Account-Security-System-Android.apk --clobber
+
+  windows:
+    permissions: { contents: write }
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - name: Set version 1.0.${{ github.run_number }}
+        run: npm version 1.0.${{ github.run_number }} --no-git-tag-version
+      - run: npm run dist:desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - name: Upload to the release
+        if: needs.prepare.outputs.publish == 'true'
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: gh release upload v1.0.${{ github.run_number }} release/Hunters-Account-Security-System-Windows-Setup.exe release/latest.yml --clobber
+
+  extension:
+    permissions: { contents: write }
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - name: Set version 1.0.${{ github.run_number }}
+        run: npm version 1.0.${{ github.run_number }} --no-git-tag-version
+      - run: npm test
+      - run: npm run dist:extension
+      - name: Upload to the release
+        if: needs.prepare.outputs.publish == 'true'
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: gh release upload v1.0.${{ github.run_number }} release/Hunters-Account-Security-System-Chrome.zip release/Hunters-Account-Security-System-Firefox.zip --clobber
+
+  release:
+    permissions: { contents: write }
+    needs: [prepare, android, windows, extension]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - name: Publish
+        run: gh release edit v1.0.${{ github.run_number }} --draft=false --latest
+      - name: Keep only the newest 5 releases
+        run: |
+          gh release list --limit 100 --json tagName,createdAt -q 'sort_by(.createdAt) | reverse | .[5:][].tagName' |
+            xargs -r -n1 gh release delete --cleanup-tag -y
