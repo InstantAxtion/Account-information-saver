@@ -1,27 +1,31 @@
 name: Build apps
 
-# Builds the Android APK and the Windows desktop app. Every push to the main branch
-# publishes them as a GitHub Release "v1.0.<run number>", which is where the apps'
-# "Check for updates" button looks for new versions.
-#
-# Distributed builds ask for the sync project on first launch.
-
+# Default branch pushes build all targets. Manual runs default to Android only.
 on:
   push:
     branches: ["**"]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      android_only:
+        description: Publish Android without Windows or extensions
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
-  signing-status:
-    permissions: {}
+  prepare:
+    permissions: { contents: write }
     runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.p.outputs.publish }}
     steps:
       - name: Check signing configuration without disclosing values
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         env:
+          PIN: ${{ vars.ANDROID_CERT_SHA256 }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
@@ -36,25 +40,15 @@ jobs:
               missing=1
             fi
           done
+          [[ -n "$PIN" ]] || { echo "::error::Set ANDROID_CERT_SHA256 in Actions variables"; missing=1; }
           exit "$missing"
 
-  # On the main branch: make a draft release first. Each build uploads its file straight into it
-  # (no Actions artifact storage), and "release" publishes it once all three builds worked.
-  prepare:
-    permissions: { contents: write }
-    runs-on: ubuntu-latest
-    outputs:
-      publish: ${{ steps.p.outputs.publish }}
-    steps:
       - id: p
         env: { DEFAULT_BRANCH: "${{ github.event.repository.default_branch }}", GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
         run: |
           if [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
-            gh release create v1.0.${{ github.run_number }} --draft --target ${{ github.sha }} --title "Hunter's Account Security System 1.0.${{ github.run_number }}" --notes-file - <<'NOTES'
-          Windows: download **Hunters-Account-Security-System-Windows-Setup.exe**. Android: download **Hunters-Account-Security-System-Android.apk**.
-          Chrome / Edge: **Hunters-Account-Security-System-Chrome.zip**. Firefox: **Hunters-Account-Security-System-Firefox.zip**.
-          Already installed? Use ☰ → Check for updates in the app.
-          (latest.yml is used by the update button. You don't need to download it.)
+            gh release create "v1.0.$GITHUB_RUN_NUMBER" --draft --target "$GITHUB_SHA" --title "Hunter's Account Security System 1.0.$GITHUB_RUN_NUMBER" --notes-file - <<'NOTES'
+          Android users upgrading from the retired signing key should verify an encrypted backup and access to the existing vault on another trusted device first. Android may require a reinstall, which deletes local app data. Keep the same Supabase project and user.
           NOTES
             echo publish=true >> "$GITHUB_OUTPUT"
           else
@@ -76,9 +70,11 @@ jobs:
         run: |
           SDKM=$(ls -d $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | tail -1)
           yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "build-tools;36.0.0" "build-tools;37.0.0" "platforms;android-37.0"
       - run: npm ci
       - name: Set version 1.0.${{ github.run_number }}
         run: npm version 1.0.${{ github.run_number }} --no-git-tag-version
+      - run: npm test
       - run: npm run build
       - run: npx cap add android
       - name: Add app icon, splash and autofill service
@@ -90,29 +86,27 @@ jobs:
       - name: Sign release with private Android key
         if: needs.prepare.outputs.publish == 'true'
         env:
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          umask 077
-          : "${KEYSTORE_B64:?Missing Android keystore}" "${STORE_PASS:?}" "${KEY_ALIAS:?}" "${KEY_PASS:?}"
-          key=$(mktemp "$RUNNER_TEMP/signing.XXXXXX")
-          trap 'rm -f "$key"' EXIT
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$key"
-          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          apk=Hunters-Account-Security-System-Android.apk
-          "$tools/zipalign" -f -P 16 4 android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
-          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" "$RUNNER_TEMP/aligned.apk"
-          "$tools/apksigner" verify --verbose "$apk"
-      - name: Upload to the release
+          bash scripts/sign-android.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload the verified APK
         if: needs.prepare.outputs.publish == 'true'
-        shell: bash
         env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
-        run: gh release upload v1.0.${{ github.run_number }} Hunters-Account-Security-System-Android.apk --clobber
+        run: |
+          apk=Hunters-Account-Security-System-Android.apk
+          gh release upload "v1.0.$GITHUB_RUN_NUMBER" "$apk" "$apk.sha256" --clobber
+          echo "digest=$(cut -d' ' -f1 "$apk.sha256")" >> "$GITHUB_OUTPUT"
+        id: upload
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
 
   windows:
+    if: ${{ !inputs.android_only }}
     permissions: { contents: write }
     needs: prepare
     runs-on: windows-latest
@@ -134,6 +128,7 @@ jobs:
         run: gh release upload v1.0.${{ github.run_number }} release/Hunters-Account-Security-System-Windows-Setup.exe release/latest.yml --clobber
 
   extension:
+    if: ${{ !inputs.android_only }}
     permissions: { contents: write }
     needs: prepare
     runs-on: ubuntu-latest
@@ -156,13 +151,31 @@ jobs:
   release:
     permissions: { contents: write }
     needs: [prepare, android, windows, extension]
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() && needs.prepare.outputs.publish == 'true' &&
+      needs.android.result == 'success' &&
+      (inputs.android_only || (needs.windows.result == 'success' && needs.extension.result == 'success'))
     runs-on: ubuntu-latest
-    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      EXPECTED: ${{ needs.android.outputs.digest }}
     steps:
-      - name: Publish
-        run: gh release edit v1.0.${{ github.run_number }} --draft=false --latest
-      - name: Keep only the newest 5 releases
+      - name: Verify the draft, publish and check the updater download
         run: |
-          gh release list --limit 100 --json tagName,createdAt -q 'sort_by(.createdAt) | reverse | .[5:][].tagName' |
-            xargs -r -n1 gh release delete --cleanup-tag -y
+          set -euo pipefail
+          tag="v1.0.$GITHUB_RUN_NUMBER"
+          apk=Hunters-Account-Security-System-Android.apk
+          check_download() {
+            local id
+            id=$(jq -er --arg name "$apk" '[.assets[] | select(.name == $name)] | select(length == 1) | .[0].id' <<< "$1")
+            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "$apk"
+            echo "$EXPECTED  $apk" | sha256sum -c -
+          }
+          draft=$(gh api "repos/$GH_REPO/releases" | jq -ce --arg tag "$tag" '.[] | select(.tag_name == $tag and .draft and .target_commitish == env.GITHUB_SHA)')
+          check_download "$draft"
+          gh release edit "$tag" --draft=false --prerelease=false --latest
+          latest=$(gh api "repos/$GH_REPO/releases/latest")
+          jq -e --arg tag "$tag" '.tag_name == $tag and (.draft or .prerelease | not)' <<< "$latest"
+          check_download "$latest"
+          jq -r .html_url <<< "$latest" | tee -a "$GITHUB_STEP_SUMMARY"

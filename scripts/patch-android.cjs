@@ -41,7 +41,10 @@ fs.writeFileSync(manifestPath, manifest);
 const gradlePath = path.join(root, "android/app/build.gradle");
 let gradle = fs.readFileSync(gradlePath, "utf8");
 if (gradle.includes("account-vault.keystore")) throw new Error("Regenerate the Android project to remove legacy signing credentials");
-const build = parseInt(process.env.GITHUB_RUN_NUMBER || "1", 10);
+const build = Number(process.env.GITHUB_RUN_NUMBER ?? require("../package.json").version.split(".")[2]);
+if (!Number.isSafeInteger(build) || build <= 31 || build > 2100000000) {
+  throw new Error("Android versionCode must exceed the retired build 31 and fit Android limits");
+}
 gradle = gradle.replace(/versionCode \d+/, `versionCode ${build}`).replace(/versionName "[^"]*"/, `versionName "1.0.${build}"`);
 fs.writeFileSync(gradlePath, gradle);
 // Fingerprint / screen-lock prompt (DevicePlugin).
