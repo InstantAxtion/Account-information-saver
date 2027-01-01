@@ -21,8 +21,11 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       publish: ${{ steps.p.outputs.publish }}
+      android_signing: ${{ steps.sig.outputs.ready }}
     steps:
+      # Missing Android signing only skips the Android release; Windows and the extensions still publish.
       - name: Check signing configuration without disclosing values
+        id: sig
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         env:
           PIN: ${{ vars.ANDROID_CERT_SHA256 }}
@@ -40,8 +43,24 @@ jobs:
               missing=1
             fi
           done
-          [[ -n "$PIN" ]] || { echo "::error::Set ANDROID_CERT_SHA256 in Actions variables"; missing=1; }
-          exit "$missing"
+          [[ -n "$PIN" ]] || { echo "::warning::ANDROID_CERT_SHA256 variable unavailable"; missing=1; }
+          if [[ "$missing" == 0 ]]; then
+            echo ready=true >> "$GITHUB_OUTPUT"
+          else
+            echo ready=false >> "$GITHUB_OUTPUT"
+            echo "::warning::Android signing isn't set up (see ANDROID-RELEASE.md). This release has no Android APK."
+          fi
+
+      # Releases must have the sync server built in, or installed apps would ask for it again after updating.
+      - name: Check the sync server settings
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env: { URL: "${{ vars.SUPABASE_URL }}", KEY: "${{ vars.SUPABASE_PUBLISHABLE_KEY }}" }
+        run: |
+          if [[ -z "$URL" || -z "$KEY" ]]; then
+            echo "::error::Add the SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY variables in Settings > Secrets and variables > Actions > Variables"
+            exit 1
+          fi
+          [[ "$URL" =~ ^https://[a-z0-9-]+\.supabase\.co/?$ ]] || { echo "::error::SUPABASE_URL must look like https://<project>.supabase.co"; exit 1; }
 
       - id: p
         env: { DEFAULT_BRANCH: "${{ github.event.repository.default_branch }}", GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
@@ -76,6 +95,10 @@ jobs:
         run: npm version 1.0.${{ github.run_number }} --no-git-tag-version
       - run: npm test
       - run: npm run build
+        env:
+          # Your sync server, from the repository's Actions variables (public values; row-level security protects the data).
+          VITE_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
       - run: npx cap add android
       - name: Add app icon, splash and autofill service
         run: node scripts/patch-android.cjs
@@ -84,7 +107,7 @@ jobs:
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon
       - name: Sign release with private Android key
-        if: needs.prepare.outputs.publish == 'true'
+        if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.android_signing == 'true'
         env:
           ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -95,7 +118,7 @@ jobs:
           set -euo pipefail
           bash scripts/sign-android.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload the verified APK
-        if: needs.prepare.outputs.publish == 'true'
+        if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.android_signing == 'true'
         env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
         run: |
           apk=Hunters-Account-Security-System-Android.apk
@@ -121,6 +144,9 @@ jobs:
       - run: npm run dist:desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          # Your sync server, from the repository's Actions variables (public values; row-level security protects the data).
+          VITE_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
       - name: Upload to the release
         if: needs.prepare.outputs.publish == 'true'
         shell: bash
@@ -142,6 +168,10 @@ jobs:
         run: npm version 1.0.${{ github.run_number }} --no-git-tag-version
       - run: npm test
       - run: npm run dist:extension
+        env:
+          # Your sync server, from the repository's Actions variables (public values; row-level security protects the data).
+          VITE_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
       - name: Upload to the release
         if: needs.prepare.outputs.publish == 'true'
         shell: bash
@@ -154,6 +184,7 @@ jobs:
     if: >-
       !cancelled() && needs.prepare.outputs.publish == 'true' &&
       needs.android.result == 'success' &&
+      (needs.prepare.outputs.android_signing == 'true' || !inputs.android_only) &&
       (inputs.android_only || (needs.windows.result == 'success' && needs.extension.result == 'success'))
     runs-on: ubuntu-latest
     env:
@@ -167,6 +198,7 @@ jobs:
           tag="v1.0.$GITHUB_RUN_NUMBER"
           apk=Hunters-Account-Security-System-Android.apk
           check_download() {
+            [[ -n "$EXPECTED" ]] || { echo "No Android APK in this release (signing not set up)."; return 0; }
             local id
             id=$(jq -er --arg name "$apk" '[.assets[] | select(.name == $name)] | select(length == 1) | .[0].id' <<< "$1")
             gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "$apk"
